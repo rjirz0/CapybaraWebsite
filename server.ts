@@ -60,7 +60,7 @@ async function getMongoDb(): Promise<Db> {
 
   const url = process.env.MONGODB_URl || process.env.MONGODB_URL;
   if (!url) {
-    throw new Error("MONGODB_URl environment variable is missing. Please add it to your secrets or environment variables.");
+    throw new Error("MONGODB_URl environment variable is missing.");
   }
 
   // Use a 5-second timeout so it fails fast instead of hanging if there are network issues
@@ -80,9 +80,42 @@ async function getMongoDb(): Promise<Db> {
   return dbInstance;
 }
 
+// In-memory submissions array for fallback when MongoDB is not configured or unavailable
+interface ContactSubmission {
+  id: string;
+  name: string;
+  email: string;
+  subject: string;
+  message: string;
+  submittedAt: Date;
+  storage: "mongodb" | "memory";
+}
+
+const inMemorySubmissions: ContactSubmission[] = [];
+
 // API Health route
 app.get("/api/health", (req, res) => {
   res.json({ status: "ok", message: "Capybara Website API is running smoothly." });
+});
+
+// GET Route to list contact submissions
+app.get("/api/contact", async (req, res) => {
+  try {
+    const url = process.env.MONGODB_URl || process.env.MONGODB_URL;
+    let mongoSubmissions: any[] = [];
+    if (url) {
+      try {
+        const db = await getMongoDb();
+        mongoSubmissions = await db.collection("contact_submissions").find({}).sort({ submittedAt: -1 }).toArray();
+      } catch (err) {
+        console.warn("Could not fetch from MongoDB, returning in-memory submissions.");
+      }
+    }
+    const all = [...mongoSubmissions, ...inMemorySubmissions];
+    res.json({ success: true, count: all.length, submissions: all });
+  } catch (error: any) {
+    res.json({ success: true, count: inMemorySubmissions.length, submissions: inMemorySubmissions });
+  }
 });
 
 // POST Route for Contact Form submissions
@@ -95,29 +128,51 @@ app.post("/api/contact", async (req, res) => {
       return res.status(400).json({ error: "Please fill in all required fields (Name, Email, Subject, Message)." });
     }
 
-    // Try to get DB and insert the submission
-    const db = await getMongoDb();
-    const collection = db.collection("contact_submissions");
-
-    const submission = {
-      name: name.trim(),
-      email: email.trim().toLowerCase(),
-      subject: subject.trim(),
-      message: message.trim(),
+    const cleanSubmission = {
+      name: String(name).trim(),
+      email: String(email).trim().toLowerCase(),
+      subject: String(subject).trim(),
+      message: String(message).trim(),
       submittedAt: new Date()
     };
 
-    const result = await collection.insertOne(submission);
+    const url = process.env.MONGODB_URl || process.env.MONGODB_URL;
+
+    if (url) {
+      try {
+        const db = await getMongoDb();
+        const collection = db.collection("contact_submissions");
+        const result = await collection.insertOne(cleanSubmission);
+
+        return res.status(201).json({
+          success: true,
+          message: "Message successfully saved to MongoDB Atlas!",
+          id: result.insertedId
+        });
+      } catch (mongoErr: any) {
+        console.warn("⚠️ MongoDB save unavailable, using in-memory storage:", mongoErr.message);
+      }
+    } else {
+      console.warn("⚠️ MONGODB_URl is not configured. Saving submission to in-memory fallback.");
+    }
+
+    // In-memory fallback
+    const memEntry: ContactSubmission = {
+      id: "mem_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5),
+      ...cleanSubmission,
+      storage: "memory"
+    };
+    inMemorySubmissions.push(memEntry);
 
     return res.status(201).json({
       success: true,
-      message: "Message successfully saved to MongoDB!",
-      id: result.insertedId
+      message: "Message received successfully! (Saved in fallback memory storage as MONGODB_URl is not set).",
+      id: memEntry.id
     });
   } catch (error: any) {
-    console.error("Database submission failed:", error);
+    console.error("Submission failed:", error);
     return res.status(500).json({
-      error: error.message || "An error occurred while saving your message to the database."
+      error: error.message || "An error occurred while processing your message."
     });
   }
 });
